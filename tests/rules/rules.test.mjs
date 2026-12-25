@@ -1,4 +1,5 @@
 import { test, before, after, beforeEach } from 'node:test';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import { doc, getDoc, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
@@ -72,15 +73,59 @@ test('unknown collections are blocked', async () => {
   await assertFails(setDoc(doc(as('owner'), 'families/f1/secrets/s1'), { a: 1 }));
 });
 
-test('member cannot change owner or join code, or delete the family', async () => {
+test('member cannot change owner, set a short join code, or delete the family', async () => {
   const db = as('owner');
-  await assertFails(updateDoc(doc(db, 'families/f1'), { joinCode: 'zzzzzzzzzzzzzzzzzzzzzzzz' }));
+  await assertFails(updateDoc(doc(db, 'families/f1'), { joinCode: 'short' }));
   await assertFails(updateDoc(doc(db, 'families/f1'), { owner: 'kid' }));
   await assertFails(deleteDoc(doc(db, 'families/f1')));
 });
 
-test('joined phones cannot remove other phones from the family', async () => {
-  await assertFails(deleteDoc(doc(as('owner'), 'families/f1/joins/owner')));
+// ---------- cancelling the invite link and disconnecting removed people ----------
+const NEW = 'z'.repeat(24), KEY = 'k'.repeat(24);
+const HASH = createHash('sha256').update(KEY).digest('hex');
+
+test('join code can be changed by the family only; the old link then stops working', async () => {
+  await assertFails(updateDoc(doc(as('stranger'), 'families/f1'), { joinCode: NEW }));
+  await assertSucceeds(updateDoc(doc(as('owner'), 'families/f1'), { joinCode: NEW }));
+  await assertFails(setDoc(doc(as('kid'), 'families/f1/joins/kid'), { code: CODE, ts: 1 }));
+  await assertSucceeds(setDoc(doc(as('kid'), 'families/f1/joins/kid'), { code: NEW, ts: 1 }));
+});
+
+test('a disconnected phone loses access and cannot come back with the old code', async () => {
+  const kid = as('kid');
+  await assertSucceeds(setDoc(doc(kid, 'families/f1/joins/kid'), { code: CODE, ts: 1 }));
+  await assertSucceeds(updateDoc(doc(as('owner'), 'families/f1'), { joinCode: NEW }));
+  await assertSucceeds(deleteDoc(doc(as('owner'), 'families/f1/joins/kid')));
+  await assertFails(getDoc(doc(kid, 'families/f1/grocery/g1')));
+  await assertFails(setDoc(doc(kid, 'families/f1/txns/t1'), { id: 't1' }));
+  await assertFails(getDoc(doc(kid, 'families/f1')));
+  await assertFails(setDoc(doc(kid, 'families/f1/joins/kid'), { code: CODE, ts: 1 }));
+  await assertFails(setDoc(doc(kid, 'families/f1/joins/kid'), { member: 'm1', ts: 1 }));
+  await assertSucceeds(getDoc(doc(kid, 'families/f1/joins/kid')));   // may see that it is out
+});
+
+test('outsiders cannot disconnect phones; the phone that made the family stays', async () => {
+  await assertSucceeds(setDoc(doc(as('kid'), 'families/f1/joins/kid'), { code: CODE, ts: 1 }));
+  await assertFails(deleteDoc(doc(as('stranger'), 'families/f1/joins/kid')));
+  await assertFails(deleteDoc(doc(as('kid'), 'families/f1/joins/owner')));
+});
+
+test('a phone can say who uses it, only for itself, and must drop the code', async () => {
+  await assertSucceeds(setDoc(doc(as('kid'), 'families/f1/joins/kid'), { code: CODE, ts: 1 }));
+  await assertSucceeds(setDoc(doc(as('kid'), 'families/f1/joins/kid'), { member: 'm1', ts: 2 }));
+  await assertFails(setDoc(doc(as('kid'), 'families/f1/joins/kid'), { member: 'm1', code: CODE, ts: 2 }));
+  await assertFails(setDoc(doc(as('kid'), 'families/f1/joins/owner'), { member: 'm1', ts: 2 }));
+});
+
+test('personal login key lets a phone in, survives a new join code, and dies when deleted', async () => {
+  const db = as('owner');
+  await assertFails(setDoc(doc(as('stranger'), `families/f1/keys/${HASH}`), { member: 'm1', ts: 1 }));
+  await assertSucceeds(setDoc(doc(db, `families/f1/keys/${HASH}`), { member: 'm1', ts: 1 }));
+  await assertSucceeds(updateDoc(doc(db, 'families/f1'), { joinCode: NEW }));
+  await assertFails(setDoc(doc(as('p1'), 'families/f1/joins/p1'), { code: HASH, ts: 1 }));   // the stored hash is no key
+  await assertSucceeds(setDoc(doc(as('p1'), 'families/f1/joins/p1'), { code: KEY, ts: 1 }));
+  await assertSucceeds(deleteDoc(doc(db, `families/f1/keys/${HASH}`)));
+  await assertFails(setDoc(doc(as('p2'), 'families/f1/joins/p2'), { code: KEY, ts: 1 }));
 });
 
 test('family phones can write cash handover records; outsiders cannot', async () => {

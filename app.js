@@ -36,6 +36,27 @@ function becomeMe(v) {
   S.me = v; localStorage.setItem('ff-me', v); V.modal = null;
   if (!isAdmin() && V.tab === 'admin') V.tab = 'money';
   commit(() => {});
+  SY?.setMember(v);
+}
+// Cancels the invite link and disconnects removed people (sync.js). Returns null and shows why if it failed.
+async function lockOut(M, opt) {
+  if (!SY) {
+    if (!CLOUD) return { phones: 0, unknown: 0, relogin: [] };   // app without a cloud: nothing to disconnect
+    M.err = 'انترنت لازم است'; render(); return null;
+  }
+  M.busy = true; M.err = null; render();
+  try {
+    const r = await SY.lockOut(opt);
+    // Logins made before personal keys carried the old invite code, so they need a new password.
+    const old = S.members.filter((m) => !m.deleted && m.id !== opt.removed && m.loginId && !m.loginKey);
+    if (old.length) await commit(() => old.forEach((m) => { m.loginId = null; }));
+    M.busy = false;
+    return { ...r, relogin: old.map((m) => m.name || m.loginUser || m.emoji) };
+  } catch (e) {
+    console.error(e);
+    Object.assign(M, { busy: false, err: `نشد — ${navigator.onLine ? e?.code || e?.message || 'error' : 'انترنت نیست'}` }); render();
+    return null;
+  }
 }
 // Opens WhatsApp with the text ready; the person picks who gets it.
 const sendWhatsApp = (text) => window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
@@ -139,7 +160,7 @@ function top() {
     <button class="mebtn" data-a="who">${face(me(), 'f56')}<span class="lab">${esc(me()?.name) || 'من'}</span></button>
     ${writer() ? `<button class="iconbtn" data-a="pocket">${L('👛', 'جیب من')}</button>` : ''}
     <h1>${title}<span class="lab">${TAB_NAME[V.tab]}</span></h1>
-    ${V.cloud ? `<span class="cloud">${{ ok: L('☁️✅', 'وصل'), pending: L('☁️⏳', 'در انتظار'), offline: L('📴', 'بی‌انترنت'), error: L('☁️❗', 'مشکل') }[V.cloud]}</span>` : ''}
+    ${V.cloud ? `<span class="cloud">${{ ok: L('☁️✅', 'وصل'), pending: L('☁️⏳', 'در انتظار'), offline: L('📴', 'بی‌انترنت'), error: L('☁️❗', 'مشکل'), out: L('🔒', 'قطع شده') }[V.cloud]}</span>` : ''}
   </header>`;
 }
 
@@ -433,6 +454,7 @@ function sheetTitle(M) {
     case 'mlogin': return 'ورود برای ' + (nm(M.memberId) || member(M.memberId)?.emoji || '');
     case 'pinForgot': return 'رمز را فراموش کردم';
     case 'people': return 'اعضای فامیل';
+    case 'rm': return (M.done ? 'پاک شد: ' : 'پاک کردن ') + (nm(M.memberId) || member(M.memberId)?.emoji || '');
     case 'pin': return (M.target === 'pocket' ? 'رمز جیب: ' : M.target === 'member' ? `رمز ${nm(M.memberId) || member(M.memberId)?.emoji || ''}: ` : 'رمز مدیر: ') + ({ set: 'رمز نو بسازید', confirm: 'دوباره بزنید', check: 'رمز را بزنید' }[M.mode]);
     case 'invite': return 'دعوت به فامیل';
     case 'tx':
@@ -521,7 +543,7 @@ function modalView() {
           <button class="save" style="background:#555" data-a="mloginCopy">📋 کاپی</button>`);
       }
       return sheet(`🔑 ${face(m, 'f40')}`, `
-        ${m?.loginUser ? `<p class="lbl" style="text-align:center">ورود فعلی: <b dir="auto">${esc(m.loginUser)}</b> — رمز نو، رمز کهنه را باطل می‌کند</p>` : ''}
+        ${m?.loginId ? `<p class="lbl" style="text-align:center">ورود فعلی: <b dir="auto">${esc(m.loginUser)}</b> — رمز نو، رمز کهنه را باطل می‌کند</p>` : ''}
         <label class="field">👤<input id="muser" placeholder="نام کاربری — مثلاً ali" value="${esc(M.user || '')}" autocapitalize="none" spellcheck="false" dir="auto"></label>
         <label class="field">🔑<input id="mpass" placeholder="رمز — حداقل ۶ حرف یا عدد" value="${esc(M.pass0 || '')}" autocapitalize="none" spellcheck="false" dir="ltr"></label>
         <p class="lbl" style="text-align:center">رمز را خودتان بنویسید یا همین را نگه دارید — حداقل ۶ حرف یا عدد (انگلیسی). این PIN نیست.</p>
@@ -536,12 +558,33 @@ function modalView() {
         ${me() && !writer() ? '' : '<button class="tile add" data-a="newSelf"><span class="pic">➕</span><small>من نو هستم</small></button>'}</div>
         ${CLOUD ? `<button class="save" style="background:var(--in)" data-a="pasteInvite">📋 لینک دعوت دارم — بچسبانم</button>
           <button class="save" style="background:var(--sel)" data-a="loginStart">🔑 ورود با نام کاربری و رمز</button>` : ''}`);
+    case 'rm': {
+      const m = member(M.memberId), err = M.err ? `<p class="out-c" style="text-align:center;font-weight:700">❗ ${esc(M.err)}</p>` : '';
+      if (!M.done) {
+        return sheet(`🗑️ ${face(m, 'f40')}`, `
+          <p style="text-align:center">تلفون این شخص از حساب فامیل قطع می‌شود، رمز او کار نمی‌کند، و لینک دعوت کهنه باطل می‌شود.</p>
+          <p class="lbl" style="text-align:center">حساب‌هایی که قبلاً ثبت کرده می‌ماند. چیزی که پیش از این در تلفون او بود، پاک نمی‌شود.</p>
+          ${err}
+          <button class="save danger" data-a="rmGo" ${M.busy ? 'disabled' : ''}>${M.busy ? '⏳' : '🗑️ بلی، پاک و قطع شود'}</button>
+          <button class="save" style="background:#555" data-a="people">↩️ نه</button>`);
+      }
+      const r = M.done;
+      return sheet('🔒✅', `
+        <p style="text-align:center;font-weight:700">📵 ${faDigits(r.phones)} تلفون قطع شد — لینک دعوت کهنه باطل شد</p>
+        ${r.ownerLeft ? '<p class="out-c" style="text-align:center;font-weight:700">❗ این حساب از تلفون همین شخص ساخته شده بود؛ آن تلفون قطع نمی‌شود</p>' : ''}
+        ${r.relogin?.length ? `<p style="text-align:center">🔑 این‌ها رمز نو لازم دارند (تلفون فعلی‌شان کار می‌کند): <b>${r.relogin.map(esc).join('، ')}</b></p>` : ''}
+        ${r.unknown ? `<p class="out-c" style="text-align:center;font-weight:700">❓ ${faDigits(r.unknown)} تلفون معلوم نیست از کیست — شاید از همین شخص باشد</p>
+          <p class="lbl" style="text-align:center">اگر از فامیل هستند، یک بار اپ را باز کنند تا شناخته شوند. اگر قطع کنید، برای برگشتن لینک دعوت نو لازم دارند.</p>
+          ${err}
+          <button class="save danger" data-a="rmUnknown" ${M.busy ? 'disabled' : ''}>${M.busy ? '⏳' : '📵 تلفون‌های نامعلوم را هم قطع کن'}</button>` : ''}
+        <button class="save" data-a="people">✅ خلاص</button>`);
+    }
     case 'people':
       return sheet('👨‍👩‍👧', `<div class="list">${S.members.filter((m) => !m.deleted).map((m) => `
         <div class="item">${face(m, 'f56')}<span class="grow">${esc(m.name)}</span>
           <button class="round" data-a="${m.id === S.me ? 'noop' : 'roleCycle'}" data-v="${m.id}">${L(ROLE_ICON[roleOf(m)], ROLE_NAME[roleOf(m)])}</button>
           ${m.id === S.me ? '' : `<button class="round ${m.pin ? '' : 'warn'}" data-a="memberPin" data-v="${m.id}">${m.pin ? L('🔒↩️', 'رمز نو') : L('🔓', 'رمز بده')}</button>`}
-          <button class="round ${m.loginUser ? '' : 'warn'}" data-a="memberLogin" data-v="${m.id}">${L('🔑', m.loginUser ? 'ورود' : 'ورود بده')}</button>
+          <button class="round ${m.loginId ? '' : 'warn'}" data-a="memberLogin" data-v="${m.id}">${L('🔑', m.loginId ? 'ورود' : 'ورود بده')}</button>
           ${m.id === S.me ? '' : `<button class="round" data-a="rmMember" data-v="${m.id}">${L('🗑️', 'پاک')}</button>`}</div>`).join('')}</div>
         <button class="save" data-a="newMember">➕👤 عضو نو</button>
         ${SY ? '<button class="save" style="background:var(--sel)" data-a="invite">📲 دعوت با QR</button>' : ''}`);
@@ -737,7 +780,11 @@ function modalView() {
           <div id="qr" style="width:260px;height:260px;display:grid;place-items:center">⏳</div></div>
         ${navigator.share ? '<button class="save" data-a="shareLink">📤 فرستادن لینک</button>' : ''}
         <button class="save" style="background:#555" data-a="copyLink">📋 کاپی لینک</button>
-        <p class="lbl" style="text-align:center">آیکون خانه (Home Screen): لینک را کاپی کنید ← اپ را باز کنید ← 📋 لینک دعوت دارم</p>`);
+        <p class="lbl" style="text-align:center">آیکون خانه (Home Screen): لینک را کاپی کنید ← اپ را باز کنید ← 📋 لینک دعوت دارم</p>
+        ${M.fresh ? '<p style="text-align:center;font-weight:700">✅ لینک نو ساخته شد — لینک کهنه دیگر کار نمی‌کند</p>' : ''}
+        ${M.relogin?.length ? `<p style="text-align:center">🔑 این‌ها رمز نو لازم دارند (تلفون فعلی‌شان کار می‌کند): <b>${M.relogin.map(esc).join('، ')}</b></p>` : ''}
+        ${M.err ? `<p class="out-c" style="text-align:center;font-weight:700">❗ ${esc(M.err)}</p>` : ''}
+        ${isAdmin() ? `<button class="save danger" data-a="inviteNew" ${M.busy ? 'disabled' : ''}>${M.busy ? '⏳' : M.sure ? '❗ بلی، لینک کهنه باطل شود' : '♻️ لینک نو — لینک کهنه باطل شود'}</button>` : ''}`);
     case 'tx': {
       const cats = catsFor(BASE_CATS, S.cats || [], M.type).map((c) => ({ ...c, icon: esc(c.icon), name: esc(c.name) }));
       const head = `<span class="${M.type}-c">${M.type === 'in' ? '⬇️' : '⬆️'}</span> ${M.cat ? catOf(M.type, M.cat).icon : ''}`;
@@ -965,7 +1012,31 @@ const A = {
   shareLink: () => navigator.share?.({ title: 'حساب خانواده', url: SY.inviteLink() }).catch(() => {}),
   copyLink: async () => { try { await navigator.clipboard.writeText(SY.inviteLink()); toast('📋✅'); } catch { toast('📋❌'); } },
   newMember: () => { V.modal = { kind: 'member', role: 'viewer' }; render(); },
-  rmMember: (v) => commit(() => { member(v).deleted = true; log('rmMember', '👤🗑️', member(v).name); }),
+  rmMember: (v) => requireAdmin(() => { V.modal = { kind: 'rm', memberId: v }; render(); }),
+  // Disconnect first, then mark as removed: without internet nothing happens, so "removed" is always true.
+  rmGo: () => requireAdmin(async () => {
+    const M = V.modal, m = member(M?.memberId);
+    if (M?.kind !== 'rm' || M.busy || !m) return;
+    const done = await lockOut(M, { removed: m.id });
+    if (!done) return;
+    if (m.loginId) SY?.deleteLogin(m.loginId).catch(() => {});
+    // The list may have been refreshed from the cloud while we waited: look the person up again.
+    await commit(() => { Object.assign(member(M.memberId), { deleted: true, loginId: null, loginKey: null }); log('rmMember', '👤🗑️', m.name); });
+    M.done = done; render();
+  }),
+  rmUnknown: () => requireAdmin(async () => {
+    const M = V.modal;
+    if (M?.kind !== 'rm' || M.busy || !M.done) return;
+    const more = await lockOut(M, { removed: M.memberId, unknown: true });
+    if (more) { M.done = { ...M.done, phones: M.done.phones + more.phones, unknown: 0 }; render(); }
+  }),
+  inviteNew: () => requireAdmin(async () => {
+    const M = V.modal;
+    if (M?.kind !== 'invite' || M.busy) return;
+    if (!M.sure) { M.sure = true; render(); return; }
+    const done = await lockOut(M, {});
+    if (done) { log('inviteNew', '📲♻️'); Object.assign(M, { sure: false, fresh: true, relogin: done.relogin }); commit(() => {}); }
+  }),
   memoji: (v) => { V.modal.emoji = v; V.modal.photo = null; keepName('mname'); render(); },
   mphoto: () => { keepName('mname'); takePhoto(240, (p) => { V.modal.photo = p; render(); }); },
   mrole: (v) => { V.modal.role = v; keepName('mname'); render(); },
@@ -975,7 +1046,7 @@ const A = {
     const m = { id: uid(), emoji: M.emoji || '🙂', photo: M.photo || null, name: M.name || '', role: setup ? 'admin' : M.self ? 'viewer' : M.role, ts: Date.now() };
     commit(() => {
       S.members.push(m);
-      if (setup || M.self) { S.me = m.id; localStorage.setItem('ff-me', m.id); }
+      if (setup || M.self) { S.me = m.id; localStorage.setItem('ff-me', m.id); SY?.setMember(m.id); }
       log('addMember', '👤➕', m.name);
       // Every new person gets a PIN right away (setup: the admin's own PIN).
       V.modal = setup ? { kind: 'pin', mode: 'set', seq: [], run: null, required: true }
@@ -1036,10 +1107,12 @@ const A = {
     if (!SY) { M.err = 'انترنت لازم است'; render(); return; }
     M.busy = true; M.err = null; render();
     try {
-      const { id, code, doc } = await sealLogin(user, pass, { fid: SY.familyId, code: SY.joinCode, memberId: m.id });
+      const key = await SY.makeKey(m.id);   // this person's own way in; removing them deletes it
+      const { id, code, doc } = await sealLogin(user, pass, { fid: SY.familyId, code: key.code, memberId: m.id });
       await SY.saveLogin(id, code, doc);
       if (m.loginId && m.loginId !== id) SY.deleteLogin(m.loginId).catch(() => {});   // old password stops working
-      await commit(() => { m.loginUser = user; m.loginId = id; log('login', '🔑', m.name || user); });
+      if (m.loginKey) SY.dropKey(m.loginKey).catch(() => {});
+      await commit(() => { Object.assign(member(M.memberId), { loginUser: user, loginId: id, loginKey: key.hash }); log('login', '🔑', m.name || user); });
       Object.assign(M, { busy: false, pass });
       render();
     } catch (e) {
@@ -1378,7 +1451,7 @@ document.addEventListener('change', (e) => {
 const WRITES = new Set(['addTx', 'txSave', 'txEdit', 'txDel', 'txDelAsk', 'txDelYes', 'txRestore', 'give', 'giveTo', 'giveSave',
   'returnStart', 'returnSave', 'loanNew', 'loanSave', 'loanPayStart', 'loanPaySave', 'loanDel', 'loanForEdit', 'loanForSet',
   'payEdit', 'payDel', 'payDelYes', 'jarNew', 'jarSave', 'jarMoveStart', 'jarMoveSave', 'jarDel', 'catNew', 'catSave', 'csave',
-  'pocket', 'pocketAdd', 'pocketSave', 'pocketDel', 'roleCycle', 'rmMember', 'newMember', 'memberLogin', 'memberPin']);
+  'pocket', 'pocketAdd', 'pocketSave', 'pocketDel', 'roleCycle', 'rmMember', 'rmGo', 'rmUnknown', 'inviteNew', 'newMember', 'memberLogin', 'memberPin']);
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-a]');
   if (!el) return;
@@ -1431,6 +1504,7 @@ async function connect(invite = null) {
   try {
     SY = await startSyncLazy(invite);
     if (emulator) window.__sync = SY;
+    SY.setMember(S.me);   // tell the family whose phone this is, so it can be disconnected
     try { localStorage.removeItem(PENDING); } catch { /* ignore */ }
   } catch (e) {
     console.error('sync', e);

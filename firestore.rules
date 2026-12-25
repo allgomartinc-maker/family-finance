@@ -8,6 +8,12 @@ service cloud.firestore {
     function isIn(fid) {
       return signedIn() && exists(/databases/$(db)/documents/families/$(fid)/joins/$(request.auth.uid));
     }
+    // A phone gets in with the family's current join code (invite link), or with the personal key
+    // sealed inside someone's username + password login. Only the key's hash is stored.
+    function goodCode(fid, code) {
+      return code is string && (code == get(famPath(fid)).data.joinCode
+        || exists(/databases/$(db)/documents/families/$(fid)/keys/$(hashing.sha256(code).toHexString().lower())));
+    }
     function dataColl(c) { return c in ['members', 'catalog', 'grocery', 'txns', 'bills', 'log', 'media', 'cash', 'loans', 'jars', 'contacts', 'cats']; }
 
     match /families/{fid} {
@@ -16,18 +22,31 @@ service cloud.firestore {
         && request.resource.data.joinCode is string
         && request.resource.data.joinCode.size() >= 20;
       allow read: if isIn(fid);
+      // The join code can be changed: that is how an old invite link is cancelled.
       allow update: if isIn(fid)
         && request.resource.data.owner == resource.data.owner
-        && request.resource.data.joinCode == resource.data.joinCode;
+        && request.resource.data.joinCode is string
+        && request.resource.data.joinCode.size() >= 20;
       allow delete: if false;
 
       // A phone joins by proving it knows the join code (from the QR / link).
       match /joins/{uid} {
         allow create: if signedIn() && request.auth.uid == uid
-          && request.resource.data.keys().hasOnly(['code', 'ts'])
-          && request.resource.data.code == get(famPath(fid)).data.joinCode;
-        allow read: if isIn(fid);
-        allow update, delete: if false;
+          && request.resource.data.keys().hasOnly(['code', 'ts', 'member'])
+          && goodCode(fid, request.resource.data.code);
+        allow read: if isIn(fid) || (signedIn() && request.auth.uid == uid);
+        // A joined phone says who uses it, and drops the code from its record.
+        allow update: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['ts', 'member']);
+        // Removing a person disconnects their phones. The phone that made the family can't be locked out.
+        allow delete: if isIn(fid) && uid != get(famPath(fid)).data.owner;
+      }
+
+      // Personal login keys: {id} = SHA-256 of the key. Deleting one stops that login.
+      match /keys/{id} {
+        allow read, delete: if isIn(fid);
+        allow create: if isIn(fid) && request.resource.data.keys().hasOnly(['member', 'ts']);
+        allow update: if false;
       }
 
       match /{coll}/{id} {

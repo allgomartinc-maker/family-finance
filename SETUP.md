@@ -50,6 +50,20 @@ PIN screen → **🔑 رمز را فراموش کردم** → that person's user
 The admin should make a login for themselves too, or a forgotten admin PIN can't be reset.
 The admin can also reset anyone else's PIN: اعضای فامیل → 🔒↩️.
 
+### Removing someone
+🗝️ → اعضای فامیل → 🗑️. Needs internet. It disconnects their phones, stops their password, and
+cancels the old invite link. Money records they entered stay. Data already on their phone is not erased.
+- "تلفون معلوم نیست": a phone that has not opened the new version yet. Ask the family to open the app
+  once first; a phone you disconnect needs a new invite to come back.
+- Logins made before this version need a new password after the first removal (phones already in keep working).
+- The phone that created the family can never be disconnected.
+
+### Cancel an old invite link
+🗝️ → 📲 دعوت → ♻️ لینک نو (tap twice).
+
+**Updating a live family to this version:** publish the new `firestore.rules` in the Firebase console
+first, then put the new app files online. The old app keeps working with the new rules.
+
 ## Keep secret
 The invite link/QR is the family key. Anyone with it can join. Don't post it publicly.
 Usernames + passwords are personal; the cloud only keeps an encrypted record that can't be read

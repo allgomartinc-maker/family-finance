@@ -10,6 +10,9 @@ const FAM_KEY = 'ff-family';
 
 const rand = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
 
+const sha256 = async (s) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))),
+  (b) => b.toString(16).padStart(2, '0')).join('');
+
 // Firebase is loaded and signed in once per page; the login screen and the sync share it.
 let fbReady = null;
 function fb(config, emulator) {
@@ -56,9 +59,15 @@ export async function startSync({ config, emulator, getState, onRemote, onStatus
   const hashJoin = location.hash.match(/^#join=([a-z0-9]+)\.([a-z0-9]+)$/);
   const inv = invite || (hashJoin && { fid: hashJoin[1], code: hashJoin[2] });
   let joined = false;
-  if (inv && fam?.fid !== inv.fid) {
+  // Also for our own family: a phone that was disconnected comes back with a new invite.
+  const joinAs = async (fid, code) => {
+    const ref = F.doc(db, `families/${fid}/joins/${uid}`);
+    const mine = await F.getDocFromServer(ref).catch(() => null);
+    if (!mine?.exists()) await F.setDoc(ref, { code, ts: Date.now() });
+  };
+  if (inv) {
+    await joinAs(inv.fid, inv.code);
     fam = { fid: inv.fid, code: inv.code };
-    await F.setDoc(F.doc(db, `families/${fam.fid}/joins/${uid}`), { code: fam.code, ts: Date.now() });
     joined = true;
   }
   if (hashJoin) history.replaceState(null, '', location.pathname + location.search);
@@ -78,6 +87,20 @@ export async function startSync({ config, emulator, getState, onRemote, onStatus
     for (let i = 0; i < ops.length; i += 20) await applyOps(ops.slice(i, i + 20));
   }
   localStorage.setItem(FAM_KEY, JSON.stringify(fam));
+
+  // Once the family has disconnected this phone, keep saying so (other listeners fail right after).
+  let out = false;
+  const status = (st) => { if (!out) onStatus(st); };
+  const failed = (e) => {
+    if (e?.code === 'permission-denied') { status('out'); out = true; } else status('error');
+  };
+  // Another phone may cancel the old invite link: always hand out the current code.
+  F.onSnapshot(F.doc(db, `families/${fam.fid}`), (d) => {
+    const code = d.data()?.joinCode;
+    if (!code || code === fam.code) return;
+    fam.code = code;
+    localStorage.setItem(FAM_KEY, JSON.stringify(fam));
+  }, failed);
 
   function toWrite(op) {
     const ref = F.doc(db, `${path(op.coll)}/${op.id}`);
@@ -105,7 +128,7 @@ export async function startSync({ config, emulator, getState, onRemote, onStatus
       prev[c] = snapshotOf(S[c] || [], c);
     }
     for (let i = 0; i < ops.length; i += 20) {
-      applyOps(ops.slice(i, i + 20)).catch((e) => { console.error(e); onStatus('error'); });
+      applyOps(ops.slice(i, i + 20)).catch((e) => { console.error(e); status('error'); });
     }
   }
 
@@ -115,7 +138,7 @@ export async function startSync({ config, emulator, getState, onRemote, onStatus
       : F.collection(db, path(c));
     F.onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
       const m = snap.metadata;
-      onStatus(m.hasPendingWrites ? 'pending' : m.fromCache ? 'offline' : 'ok');
+      status(m.hasPendingWrites ? 'pending' : m.fromCache ? 'offline' : 'ok');
       if (!snap.docChanges().length && ready.has(c)) return;
       const recs = snap.docs.map((d) => d.data());
       prev[c] = snapshotOf(recs, c);
@@ -126,12 +149,12 @@ export async function startSync({ config, emulator, getState, onRemote, onStatus
         const early = planWrites(base[c], c, getState()[c] || []);
         delete base[c];
         for (let i = 0; i < early.length; i += 20) {
-          applyOps(early.slice(i, i + 20)).catch((e) => { console.error(e); onStatus('error'); });
+          applyOps(early.slice(i, i + 20)).catch((e) => { console.error(e); status('error'); });
         }
         if (early.length) return;
       }
       onRemote(c, recs);
-    }, (e) => { console.error(c, e); onStatus('error'); });
+    }, (e) => { console.error(c, e); failed(e); });
   }
 
   const media = new Map();
@@ -148,10 +171,52 @@ export async function startSync({ config, emulator, getState, onRemote, onStatus
   async function saveLogin(id, code, doc) {
     const ts = Date.now();
     await F.setDoc(F.doc(db, `families/${id}`), { owner: uid, joinCode: code, ts });
-    await F.setDoc(F.doc(db, `families/${id}/joins/${uid}`), { code, ts });
+    await joinAs(id, code);
     await F.setDoc(F.doc(db, LOGIN_DOC(id)), { id: 'login', ...doc, ts });
   }
   const deleteLogin = (id) => F.deleteDoc(F.doc(db, LOGIN_DOC(id)));   // old password stops working
+  // Every login carries its own key, so one person can be locked out without touching the others.
+  async function makeKey(memberId) {
+    const code = rand(24), hash = await sha256(code);
+    await F.setDoc(F.doc(db, `${path('keys')}/${hash}`), { member: memberId, ts: Date.now() });
+    return { code, hash };
+  }
+  const dropKey = (hash) => F.deleteDoc(F.doc(db, `${path('keys')}/${hash}`));
+  // Which person uses this phone; also drops the join code from the phone's record.
+  const setMember = (memberId) => F.setDoc(F.doc(db, `${path('joins')}/${uid}`), { member: memberId || null, ts: Date.now() })
+    .catch((e) => console.warn('setMember', e?.code));
+  // Cancel the invite link and disconnect everyone who was removed: `removed` (being removed now) and
+  // anyone removed before. unknown: true also disconnects phones that never said who uses them.
+  // Reads from the server, so it fails (and changes nothing) without internet.
+  async function lockOut({ removed = null, unknown = false } = {}) {
+    const all = (c) => F.getDocsFromServer(F.collection(db, path(c)));
+    const [famDoc, members, joins, keys] = await Promise.all(
+      [F.getDocFromServer(F.doc(db, `families/${fam.fid}`)), all('members'), all('joins'), all('keys')]);
+    const owner = famDoc.data().owner;
+    const people = members.docs.map((d) => d.data());
+    const gone = new Set(people.filter((m) => m.deleted).map((m) => m.id));
+    if (removed) gone.add(removed);
+    const keep = new Set(people.filter((m) => !gone.has(m.id) && m.loginKey).map((m) => m.loginKey));
+    const others = joins.docs.filter((d) => d.id !== uid);
+    const isGone = (d) => gone.has(d.data().member), isUnknown = (d) => !d.data().member;
+    const cut = others.filter((d) => d.id !== owner && (isGone(d) || (unknown && isUnknown(d))));
+    const refs = [...cut, ...keys.docs.filter((d) => !keep.has(d.id))].map((d) => d.ref);
+    const code = rand(24);
+    // First batch changes the code, so nobody can come back while the rest is being cleaned.
+    for (let i = 0; i === 0 || i < refs.length; i += 400) {
+      const b = F.writeBatch(db);
+      if (i === 0) b.update(famDoc.ref, { joinCode: code });
+      refs.slice(i, i + 400).forEach((r) => b.delete(r));
+      await b.commit();
+    }
+    fam.code = code;
+    localStorage.setItem(FAM_KEY, JSON.stringify(fam));
+    return {
+      phones: cut.length,
+      unknown: unknown ? 0 : others.filter((d) => d.id !== owner && isUnknown(d)).length,
+      ownerLeft: others.some((d) => d.id === owner && isGone(d)),   // the phone that made the family stays
+    };
+  }
   const readLogin = (id, code) => getLogin({ config, emulator, id, code });
-  return { push, getMedia, inviteLink, joined, uid, net, saveLogin, deleteLogin, readLogin, familyId: fam.fid, joinCode: fam.code };
+  return { push, getMedia, inviteLink, joined, uid, net, saveLogin, deleteLogin, readLogin, makeKey, dropKey, setMember, lockOut, familyId: fam.fid };
 }
